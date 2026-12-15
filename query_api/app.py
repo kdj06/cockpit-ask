@@ -38,7 +38,7 @@ API_KEY = os.environ.get("QUERY_API_KEY", "")
 DATABASE_URL = os.environ.get("DATABASE_URL", "")
 MAX_ROWS = int(os.environ.get("MAX_ROWS", "1000"))
 STATEMENT_TIMEOUT_MS = int(os.environ.get("STATEMENT_TIMEOUT_MS", "10000"))
-DB_WAIT_SECONDS = 5  # how long to wait for a free database connection
+DB_WAIT_SECONDS = 5  # wait for a free connection before answering "database unavailable"
 RATE_LIMIT_PER_MIN = int(os.environ.get("RATE_LIMIT_PER_MIN", "120"))
 
 # Columns whose values the agent should know exactly (it can't guess "own_damage" vs "own damage").
@@ -57,7 +57,6 @@ _hits: dict[str, deque] = defaultdict(deque)
 
 def _configure(conn: psycopg.Connection) -> None:
     conn.read_only = True
-    conn.autocommit = False
 
 
 @asynccontextmanager
@@ -76,20 +75,42 @@ app = FastAPI(title="Cockpit query API", lifespan=lifespan, docs_url=None, redoc
 
 
 def _audit(**fields) -> None:
+    """One JSON log line per event. SQL is cut to 2,000 characters; the API key is never logged."""
+    if "sql" in fields:
+        fields["sql"] = fields["sql"][:2000]
     log.info(json.dumps({"ts": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), **fields}, default=str))
+
+
+def _client(request: Request) -> str | None:
+    return request.client.host if request.client else None
+
+
+def _ms_since(start: float) -> int:
+    return round((time.perf_counter() - start) * 1000)
+
+
+def _database_unavailable() -> JSONResponse:
+    return JSONResponse(status_code=503, content={
+        "error": "database_unavailable", "detail": "The database is not reachable right now. Try again shortly."})
 
 
 def require_key(request: Request, x_api_key: str = Header(default="")) -> None:
     if not hmac.compare_digest(x_api_key.encode(), API_KEY.encode()):
-        _audit(event="auth_failed", client=request.client.host if request.client else None)
+        _audit(event="auth_failed", client=_client(request))
         raise HTTPException(status_code=401, detail="Missing or wrong API key.")
-    client = request.client.host if request.client else "unknown"
-    now, window = time.monotonic(), _hits[client]
+
+
+def rate_limit(request: Request) -> None:
+    """At most RATE_LIMIT_PER_MIN requests per caller address in any 60 seconds."""
+    now, window = time.monotonic(), _hits[_client(request) or "unknown"]
     while window and now - window[0] > 60:
         window.popleft()
     if len(window) >= RATE_LIMIT_PER_MIN:
         raise HTTPException(status_code=429, detail="Too many requests; try again in a minute.")
     window.append(now)
+
+
+PROTECTED = [Depends(require_key), Depends(rate_limit)]
 
 
 def _plain(value):
@@ -111,15 +132,14 @@ def health():
     return {"status": "ok"}
 
 
-@app.get("/schema", dependencies=[Depends(require_key)])
+@app.get("/schema", dependencies=PROTECTED)
 def schema():
     global _schema_cache
     if _schema_cache is None:
         try:
             _schema_cache = _load_schema()
         except PoolTimeout:
-            return JSONResponse(status_code=503, content={
-                "error": "database_unavailable", "detail": "The database is not reachable right now. Try again shortly."})
+            return _database_unavailable()
     return _schema_cache
 
 
@@ -151,13 +171,13 @@ def _load_schema() -> dict:
     }
 
 
-@app.post("/query", dependencies=[Depends(require_key)])
+@app.post("/query", dependencies=PROTECTED)
 def query(body: QueryIn, request: Request):
-    client = request.client.host if request.client else None
+    client = _client(request)
     try:
         checked = check(body.sql)
     except Rejected as e:
-        _audit(event="rejected", client=client, sql=body.sql[:2000], reason=str(e))
+        _audit(event="rejected", client=client, sql=body.sql, reason=str(e))
         return JSONResponse(status_code=400, content={"error": "rejected", "detail": str(e)})
 
     start = time.perf_counter()
@@ -166,30 +186,27 @@ def query(body: QueryIn, request: Request):
             conn.execute("SET TRANSACTION READ ONLY")
             conn.execute(f"SET LOCAL statement_timeout = {int(STATEMENT_TIMEOUT_MS)}")
             conn.execute("SET LOCAL search_path = motor")
-            # A server-side cursor, so at most MAX_ROWS + 1 rows ever leave the database.
+            # A named (server-side) cursor, so at most MAX_ROWS + 1 rows ever leave the database.
             with conn.cursor(name="q") as cur:
                 cur.execute(checked.sql)
                 rows = cur.fetchmany(MAX_ROWS + 1)
                 columns = [d.name for d in cur.description]
     except PoolTimeout:
-        _audit(event="db_unavailable", client=client, sql=checked.sql[:2000])
-        return JSONResponse(status_code=503, content={
-            "error": "database_unavailable", "detail": "The database is not reachable right now. Try again shortly."})
+        _audit(event="db_unavailable", client=client, sql=checked.sql)
+        return _database_unavailable()
     except psycopg.errors.QueryCanceled:
-        ms = round((time.perf_counter() - start) * 1000)
-        _audit(event="timeout", client=client, sql=checked.sql[:2000], elapsed_ms=ms)
+        _audit(event="timeout", client=client, sql=checked.sql, elapsed_ms=_ms_since(start))
         return JSONResponse(status_code=400, content={
             "error": "timeout", "detail": f"The query took longer than {STATEMENT_TIMEOUT_MS / 1000:.0f} seconds and was stopped."})
     except psycopg.Error as e:
-        ms = round((time.perf_counter() - start) * 1000)
-        msg = (e.diag.message_primary or str(e)).strip()
-        _audit(event="db_error", client=client, sql=checked.sql[:2000], elapsed_ms=ms, error=msg)
-        return JSONResponse(status_code=400, content={"error": "database_error", "detail": msg})
+        message = (e.diag.message_primary or str(e)).strip()
+        _audit(event="db_error", client=client, sql=checked.sql, elapsed_ms=_ms_since(start), error=message)
+        return JSONResponse(status_code=400, content={"error": "database_error", "detail": message})
 
     truncated = len(rows) > MAX_ROWS
     rows = rows[:MAX_ROWS]
-    ms = round((time.perf_counter() - start) * 1000)
-    _audit(event="query", client=client, sql=checked.sql[:2000], tables=checked.tables, rows=len(rows),
+    ms = _ms_since(start)
+    _audit(event="query", client=client, sql=checked.sql, tables=checked.tables, rows=len(rows),
            truncated=truncated, elapsed_ms=ms)
     return {
         "columns": columns,
