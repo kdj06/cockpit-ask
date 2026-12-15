@@ -3,16 +3,14 @@
 Usage:
     python generate.py --dsn "postgresql://postgres@localhost/cockpit" [--scale 0.1] [--as-of 2026-12-13] [--seed 42]
 
-The script recreates the `motor` schema from schema.sql, then loads every table with COPY.
-Monthly claim volumes follow the cockpit prototype's figures (Dec 2024 to Nov 2026) times --scale.
-Everything is synthetic: customers have no names or identity numbers.
+Recreates the `motor` schema from schema.sql and loads every table with COPY. Monthly claim
+volumes follow the cockpit prototype (Dec 2024 to Nov 2026) times --scale. A fixed seed gives
+the same data on every run. Customers have no names or identity numbers.
 """
 
 from __future__ import annotations
 
 import argparse
-import datetime as dt
-import io
 from pathlib import Path
 
 import numpy as np
@@ -59,225 +57,261 @@ REJECTION_REASONS = [("Driver not licensed for the vehicle", 22), ("Policy not i
 WORKSHOP_WORDS = ["Al Noor", "Al Fajr", "Al Waha", "Al Rawabi", "Al Masa", "Al Safwa", "Al Bayan", "Al Jazeera",
                   "Al Qimma", "Al Yamama", "Al Bustan", "Al Hilal", "Al Majd", "Al Riyada", "Al Tamayoz", "Al Itqan"]
 
+CITY_WEIGHTS = [c[2] for c in CITIES]
+MAKE_WEIGHTS = [m[2] for m in MAKES]
+MAKE_COST = np.array([m[3] for m in MAKES])
+LOB_CODES = np.array(["CO", "CP", "TP"])  # policies store the index: 0 CO, 1 CP, 2 TP
+RENEWAL_RATE = np.array([0.74, 0.52, 0.61])  # base rate per LOB index
+TABLE_ORDER = ["lines_of_business", "cities", "customers", "vehicle_makes", "policies",
+               "repair_centres", "claims", "payments", "repair_jobs"]
+INDEXES = ["claims (reported_date)", "claims (policy_id)", "claims (city_id)", "payments (claim_id)",
+           "repair_jobs (claim_id)", "repair_jobs (repair_centre_id)", "policies (end_date)",
+           "policies (renewed_from_policy_id)"]
 
-def month_start(m: str) -> np.datetime64:
-    return np.datetime64(m + "-01")
+
+def month_start(month: str) -> np.datetime64:
+    return np.datetime64(month + "-01")
 
 
-def month_end(m: str) -> np.datetime64:  # exclusive
-    return (np.datetime64(m, "M") + np.timedelta64(1, "M")).astype("datetime64[D]")
+def month_end(month: str) -> np.datetime64:
+    """First day of the next month (exclusive end)."""
+    return (np.datetime64(month, "M") + np.timedelta64(1, "M")).astype("datetime64[D]")
 
 
 def pick(rng, weights, size):
+    """Random indexes into `weights`, drawn in proportion to the weights."""
     w = np.asarray(weights, dtype=float)
     return rng.choice(len(w), size=size, p=w / w.sum())
 
 
-def build(scale: float, as_of: np.datetime64, seed: int) -> dict[str, list[tuple]]:
-    rng = np.random.default_rng(seed)
-    city_w = [c[2] for c in CITIES]
-    make_w = [m[2] for m in MAKES]
-    n_city = len(CITIES)
-
-    # Months covered: the 24 prototype months plus the partial month up to as_of.
+def months_covered(as_of):
+    """The prototype's months plus any later month up to as_of, and the share of each month covered."""
     months = list(MONTHS)
-    m = np.datetime64(MONTHS[-1], "M") + np.timedelta64(1, "M")
-    while m.astype("datetime64[D]") <= as_of:
-        months.append(str(m))
-        m += np.timedelta64(1, "M")
-    def vol(series, i):
-        if i < len(series):
-            return series[i]
-        return series[-1]  # later months reuse the last month's volume
-    month_frac = []
-    for mm in months:
-        s, e = month_start(mm), month_end(mm)
-        cut = min(e, as_of + DAY)
-        month_frac.append(max(0, (cut - s) / DAY) / ((e - s) / DAY))
+    month = np.datetime64(MONTHS[-1], "M") + np.timedelta64(1, "M")
+    while month.astype("datetime64[D]") <= as_of:
+        months.append(str(month))
+        month += np.timedelta64(1, "M")
+    shares = []
+    for m in months:
+        first, end = month_start(m), month_end(m)
+        covered_until = min(end, as_of + DAY)
+        shares.append(max(0, (covered_until - first) / DAY) / ((end - first) / DAY))
+    return months, shares
 
-    # ---------- customers ----------
-    n_cust = int(1_100_000 * scale)
-    ctype = np.sort(pick(rng, [93, 6, 1], n_cust))  # sorted, so each type is one id range
-    types = np.array(["individual", "corporate", "government"])[ctype]
-    bands = np.array(["18-24", "25-34", "35-44", "45-54", "55+"])[pick(rng, [14, 34, 26, 16, 10], n_cust)]
+
+def monthly_volume(series, i):
+    """Months after the prototype's last one reuse its volume."""
+    return series[min(i, len(series) - 1)]
+
+
+def concat(parts):
+    return {key: np.concatenate([p[key] for p in parts]) for key in parts[0]}
+
+
+def make_customers(rng, n):
+    type_index = np.sort(pick(rng, [93, 6, 1], n))  # sorted, so each type is one range of ids
+    types = np.array(["individual", "corporate", "government"])[type_index]
+    bands = np.array(["18-24", "25-34", "35-44", "45-54", "55+"])[pick(rng, [14, 34, 26, 16, 10], n)]
     bands = np.where(types == "individual", bands, None)
-    cust_city = pick(rng, city_w, n_cust)
-    customers = [(i + 1, types[i], bands[i], int(cust_city[i]) + 1) for i in range(n_cust)]
+    city = pick(rng, CITY_WEIGHTS, n)
+    rows = [(i + 1, types[i], bands[i], int(city[i]) + 1) for i in range(n)]
+    return rows, type_index, types, city
 
-    # ---------- policies: an initial book, renewals on expiry, and new business each month ----------
-    pol = {k: [] for k in ("lob", "cust", "make", "year", "start", "prem", "prev")}
 
-    def add_policies(lob, cust, make, year, start, prem, prev):
-        for k, v in zip(pol, (lob, cust, make, year, start, prem, prev)):
-            pol[k].append(np.asarray(v))
+def new_policies(rng, n, start_from, start_until, lob_weights, type_ranges):
+    """n new-business policies starting between the two dates."""
+    lob = pick(rng, lob_weights, n)
+    # Individuals hold 88% of policies, corporate fleets 10%, government 2%.
+    holder_type = pick(rng, [88, 10, 2], n)
+    first_id, last_id = type_ranges
+    customer = rng.integers(first_id[holder_type], last_id[holder_type]) + 1
+    make = pick(rng, MAKE_WEIGHTS, n)
+    year = rng.integers(2012, 2027, n)
+    start = start_from + rng.integers(0, int((start_until - start_from) / DAY), n) * DAY
+    car_value = 60_000 * MAKE_COST[make] * rng.lognormal(0, 0.25, n)
+    premium = np.where(lob == 2, rng.normal(900, 180, n).clip(450), car_value * np.where(lob == 0, 0.042, 0.036))
+    return {"lob": lob, "customer": customer, "make": make, "year": year,
+            "start": start.astype("datetime64[D]"), "premium": premium.round(2), "renews": np.full(n, -1)}
 
-    type_lo = np.searchsorted(ctype, [0, 1, 2]); type_hi = np.searchsorted(ctype, [0, 1, 2], side="right")
 
-    def new_book(n, start_lo, start_hi, lob_w):
-        lob = pick(rng, lob_w, n)  # 0 CO, 1 CP, 2 TP
-        # Policies by customer type: individuals 88%, corporate fleets 10%, government 2%.
-        pt = pick(rng, [88, 10, 2], n)
-        cust = rng.integers(type_lo[pt], type_hi[pt]) + 1
-        make = pick(rng, make_w, n)
-        year = rng.integers(2012, 2027, n)
-        span = int((start_hi - start_lo) / DAY)
-        start = start_lo + rng.integers(0, span, n) * DAY
-        value = 60_000 * np.array([m[3] for m in MAKES])[make] * rng.lognormal(0, 0.25, n)
-        prem = np.where(lob == 2, rng.normal(900, 180, n).clip(450), value * np.where(lob == 0, 0.042, 0.036))
-        add_policies(lob, cust, make, year, start, prem.round(2), np.full(n, -1))
+def add_renewals(rng, book, customer_types, as_of):
+    """Renew policies that expire by as_of, generation by generation, and return the whole book.
 
-    book_start = np.datetime64("2023-12-01")
-    # In force at the start: about 1.25 million policies at full scale (prototype: TP 750k, CO 260k, CP 215k).
-    new_book(int(1_250_000 * scale), book_start, np.datetime64("2024-12-01"), [21, 17, 62])
-    for i, mm in enumerate(months):
-        n_new = int(38_000 * scale * month_frac[i])
-        if n_new:
-            new_book(n_new, month_start(mm), min(month_end(mm), as_of + DAY), [27, 25, 48])
-
-    lob = np.concatenate(pol["lob"]); cust = np.concatenate(pol["cust"]); make = np.concatenate(pol["make"])
-    year = np.concatenate(pol["year"]); start = np.concatenate(pol["start"]).astype("datetime64[D]")
-    prem = np.concatenate(pol["prem"]); prev = np.concatenate(pol["prev"])
-
-    # Renewals: walk forward in start order; each policy that expires on or before as_of may renew.
-    # Base renewal rates by LOB, drifting slightly over time; corporate customers renew more.
-    base_rate = np.array([0.74, 0.52, 0.61])
-    cust_types = np.array([c[1] for c in customers])
-    chunks_lob, chunks_cust, chunks_make, chunks_year, chunks_start, chunks_prem, chunks_prev = [lob], [cust], [make], [year], [start], [prem], [prev]
-    frontier = np.arange(len(lob))
-    next_id = len(lob)
-    while len(frontier):
-        f_start = np.concatenate(chunks_start)[frontier]
-        f_end = f_start + 365 * DAY
-        due = f_end <= as_of
-        frontier = frontier[due]; f_end = f_end[due]
-        if not len(frontier):
+    Renewal rates depend on the LOB, drift slightly over time, and are higher for corporate customers.
+    """
+    parts = [book]
+    candidates = np.arange(len(book["lob"]))
+    while len(candidates):
+        everything = concat(parts)
+        expiry = everything["start"][candidates] + 365 * DAY
+        due = expiry <= as_of
+        candidates, expiry = candidates[due], expiry[due]
+        if not len(candidates):
             break
-        all_lob = np.concatenate(chunks_lob); all_cust = np.concatenate(chunks_cust)
-        all_make = np.concatenate(chunks_make); all_year = np.concatenate(chunks_year); all_prem = np.concatenate(chunks_prem)
-        fl = all_lob[frontier]
-        months_in = ((f_end - np.datetime64("2024-12-01")) / DAY / 30.4).clip(0)
-        p = base_rate[fl] + 0.002 * months_in * np.where(fl == 1, 1.0, -0.5)
-        p = p + np.where(cust_types[all_cust[frontier] - 1] == "corporate", 0.08, 0.0)
-        renew = rng.random(len(frontier)) < p.clip(0.05, 0.95)
-        src = frontier[renew]
-        n = len(src)
-        chunks_lob.append(all_lob[src]); chunks_cust.append(all_cust[src]); chunks_make.append(all_make[src])
-        chunks_year.append(all_year[src]); chunks_start.append(f_end[renew])
-        chunks_prem.append((all_prem[src] * rng.normal(1.03, 0.04, n)).round(2)); chunks_prev.append(src)
-        frontier = np.arange(next_id, next_id + n)
-        next_id += n
+        lob = everything["lob"][candidates]
+        months_since_start = ((expiry - np.datetime64("2024-12-01")) / DAY / 30.4).clip(0)
+        rate = RENEWAL_RATE[lob] + 0.002 * months_since_start * np.where(lob == 1, 1.0, -0.5)
+        rate = rate + np.where(customer_types[everything["customer"][candidates] - 1] == "corporate", 0.08, 0.0)
+        renewed = rng.random(len(candidates)) < rate.clip(0.05, 0.95)
+        old = candidates[renewed]
+        parts.append({
+            "lob": everything["lob"][old], "customer": everything["customer"][old],
+            "make": everything["make"][old], "year": everything["year"][old],
+            "start": expiry[renewed],
+            "premium": (everything["premium"][old] * rng.normal(1.03, 0.04, len(old))).round(2),
+            "renews": old,
+        })
+        next_id = len(everything["lob"])
+        candidates = np.arange(next_id, next_id + len(old))
+    return concat(parts)
 
-    lob = np.concatenate(chunks_lob); cust = np.concatenate(chunks_cust); make = np.concatenate(chunks_make)
-    year = np.concatenate(chunks_year); start = np.concatenate(chunks_start); prem = np.concatenate(chunks_prem)
-    prev = np.concatenate(chunks_prev)
-    end = start + 365 * DAY
-    n_pol = len(lob)
-    lob_codes = np.array(["CO", "CP", "TP"])
-    policies = [(i + 1, lob_codes[lob[i]], int(cust[i]), int(make[i]) + 1, int(year[i]), str(start[i]), str(end[i]),
-                 float(prem[i]), (int(prev[i]) + 1) if prev[i] >= 0 else None) for i in range(n_pol)]
 
-    # ---------- repair centres ----------
-    centres, centre_city, centre_speed = [], [], []
-    cid = 0
-    for ci, (cname, _, w) in enumerate(CITIES):
-        k = max(1, int(round(w / 3)))
-        for j in range(k):
+def make_policies(rng, scale, months, shares, as_of, type_index, customer_types):
+    type_ranges = (np.searchsorted(type_index, [0, 1, 2]), np.searchsorted(type_index, [0, 1, 2], side="right"))
+    # The book in force at the start: about 1.25 million policies at full scale (TP 750k, CO 260k, CP 215k).
+    parts = [new_policies(rng, int(1_250_000 * scale), np.datetime64("2023-12-01"), np.datetime64("2024-12-01"),
+                          [21, 17, 62], type_ranges)]
+    for month, share in zip(months, shares):
+        n = int(38_000 * scale * share)
+        if n:
+            parts.append(new_policies(rng, n, month_start(month), min(month_end(month), as_of + DAY),
+                                      [27, 25, 48], type_ranges))
+    book = add_renewals(rng, concat(parts), customer_types, as_of)
+    end = book["start"] + 365 * DAY
+    rows = [(i + 1, LOB_CODES[book["lob"][i]], int(book["customer"][i]), int(book["make"][i]) + 1,
+             int(book["year"][i]), str(book["start"][i]), str(end[i]), float(book["premium"][i]),
+             int(book["renews"][i]) + 1 if book["renews"][i] >= 0 else None) for i in range(len(end))]
+    return rows, book
+
+
+def make_repair_centres(rng):
+    rows, city, speed = [], [], []
+    for ci, (city_name, _, weight) in enumerate(CITIES):
+        count = max(1, int(round(weight / 3)))
+        for j in range(count):
             word = WORKSHOP_WORDS[(ci * 3 + j) % len(WORKSHOP_WORDS)]
-            cid += 1
-            centres.append((cid, f"{word} Auto Centre {cname}" + (f" {j + 1}" if k > 1 else ""), ci + 1))
-            centre_city.append(ci)
-            centre_speed.append(rng.uniform(7, 30))  # typical days from receiving the car to delivery
-    centre_city = np.array(centre_city); centre_speed = np.array(centre_speed)
-    # A few clearly slow workshops so "which take longest" has a visible answer.
-    for slow in rng.choice(len(centres), 4, replace=False):
-        centre_speed[slow] = rng.uniform(38, 52)
+            number = f" {j + 1}" if count > 1 else ""
+            rows.append((len(rows) + 1, f"{word} Auto Centre {city_name}{number}", ci + 1))
+            city.append(ci)
+            speed.append(rng.uniform(7, 30))  # typical days from receiving a car to handing it back
+    speed = np.array(speed)
+    # A few clearly slow workshops, so "which take longest" has a visible answer.
+    for slow in rng.choice(len(rows), 4, replace=False):
+        speed[slow] = rng.uniform(38, 52)
+    return rows, np.array(city), speed
 
-    # ---------- claims, payments and repair jobs ----------
+
+def draw_claims(rng, claim_type, n, pool, month, first, stop, n_total_loss, book, customer_city, as_of):
+    """Attributes of n claims of one type reported in one month, as arrays."""
+    own_damage = claim_type == "own_damage"
+    policy = rng.choice(pool, n)
+    reported = first + rng.integers(0, int((stop - first) / DAY), n) * DAY
+    home_city = customer_city[book["customer"][policy] - 1]
+    city = np.where(rng.random(n) < 0.85, home_city, pick(rng, CITY_WEIGHTS, n))
+    make = book["make"][policy]
+
+    total_loss = np.zeros(n, bool)
+    if own_damage and n_total_loss:
+        weight = np.ones(n)
+        if month == "2026-04":  # an unusual spike driven by Toyota and Hyundai
+            weight = weight * np.where(np.isin(make, [0, 1]), 3.0, 1.0)
+        total_loss[rng.choice(n, min(n_total_loss, n), replace=False, p=weight / weight.sum())] = True
+
+    city_reject = np.array([CITY_REJECT.get(c[0], 1.0) for c in CITIES])
+    rejected = (rng.random(n) < (0.11 if own_damage else 0.04) * city_reject[city]) & ~total_loss
+    fraud = rng.random(n) < (0.018 if own_damage else 0.006)
+    rejected |= fraud & (rng.random(n) < 0.35)
+
+    if own_damage:
+        estimate = 9_000 * MAKE_COST[make] * rng.lognormal(0, 0.6, n)
+        estimate = np.where(total_loss, 55_000 * MAKE_COST[make] * rng.lognormal(0, 0.3, n), estimate)
+    else:
+        estimate = 7_500 * rng.lognormal(0, 0.8, n)
+        estimate = np.where(rng.random(n) < 0.01, estimate * 12, estimate)  # rare injury claims
+
+    age = ((as_of - reported) / DAY).astype(int)
+    handling_days = rng.gamma(2.0, 12 if own_damage else 18, n) + np.where(total_loss, 25, 0) + np.where(fraud, 60, 0)
+    handling_days = np.where(rng.random(n) < 0.03, handling_days + rng.uniform(150, 400, n), handling_days)
+    closed = handling_days < age
+    return {
+        "policy": policy, "reported": reported, "city": city, "total_loss": total_loss, "fraud": fraud,
+        "estimate": estimate.round(2),
+        "status": np.where(rejected & closed, "rejected", np.where(closed, "closed", "open")),
+        "closed_on": reported + handling_days.astype(int) * DAY,
+        "reason": pick(rng, [r[1] for r in REJECTION_REASONS], n),
+        "no_reason": rng.random(n) < 0.3,
+    }
+
+
+def add_payments(rng, payments, claim_id, status, estimate, reported, closed_on, as_of):
+    paid = estimate * (rng.uniform(0.8, 1.05) if status == "closed" else rng.uniform(0.0, 0.6))
+    n_payments = 1 if paid < 15_000 else int(rng.integers(1, 4))
+    last_day = closed_on if status == "closed" else as_of
+    span = max(1, int((last_day - reported) / DAY))
+    if paid >= 50:
+        for amount in rng.dirichlet(np.ones(n_payments)) * paid:
+            paid_on = reported + int(rng.integers(1, span + 1)) * DAY
+            payments.append((len(payments) + 1, claim_id, str(paid_on), float(round(amount, 2))))
+
+
+def add_repair_job(rng, jobs, claim_id, status, city, reported, centre_city, centre_speed, as_of):
+    local = np.flatnonzero(centre_city == city)
+    centre = int(rng.choice(local)) if len(local) and rng.random() < 0.9 else int(rng.integers(0, len(centre_city)))
+    assigned = reported + int(rng.integers(1, 6)) * DAY
+    received = assigned + int(rng.integers(0, 5)) * DAY
+    delivered = received + int(max(2, rng.normal(centre_speed[centre], centre_speed[centre] * 0.25))) * DAY
+    if assigned > as_of:
+        return
+    jobs.append((len(jobs) + 1, claim_id, centre + 1, str(assigned),
+                 str(received) if received <= as_of else None,
+                 str(delivered) if delivered <= as_of and status == "closed" else None))
+
+
+def make_claims(rng, scale, months, shares, as_of, book, customer_city, centre_city, centre_speed):
     claims, payments, jobs = [], [], []
-    make_cost = np.array([m[3] for m in MAKES])
-    reason_w = [r[1] for r in REJECTION_REASONS]
-    city_rej = np.array([CITY_REJECT.get(c[0], 1.0) for c in CITIES])
-    claim_id = pay_id = job_id = 0
-    for i, mm in enumerate(months):
-        ms, me = month_start(mm), min(month_end(mm), as_of + DAY)
-        if me <= ms:
+    policy_end = book["start"] + 365 * DAY
+    for i, (month, share) in enumerate(zip(months, shares)):
+        first, stop = month_start(month), min(month_end(month), as_of + DAY)
+        if stop <= first:
             continue
-        frac = month_frac[i]
-        n_od = int(round(vol(OD_PER_MONTH, i) * scale * frac))
-        n_tp = int(round(vol(TP_PER_MONTH, i) * scale * frac))
-        n_tl = int(round(vol(TOTAL_LOSS_PER_MONTH, i) * scale * frac))
-        mid = ms + (me - ms) // 2
-        in_force = np.flatnonzero((start <= mid) & (end > mid))
-        od_pool = in_force[lob[in_force] < 2]
-        for ctype_name, n in (("own_damage", n_od), ("third_party", n_tp)):
+        n_own_damage = int(round(monthly_volume(OD_PER_MONTH, i) * scale * share))
+        n_third_party = int(round(monthly_volume(TP_PER_MONTH, i) * scale * share))
+        n_total_loss = int(round(monthly_volume(TOTAL_LOSS_PER_MONTH, i) * scale * share))
+        mid = first + (stop - first) // 2
+        in_force = np.flatnonzero((book["start"] <= mid) & (policy_end > mid))
+        shamel = in_force[book["lob"][in_force] < 2]  # own damage needs a Shamel policy (CO or CP)
+
+        for claim_type, n, pool in (("own_damage", n_own_damage, shamel), ("third_party", n_third_party, in_force)):
             if n == 0:
                 continue
-            pool = od_pool if ctype_name == "own_damage" else in_force
-            pidx = rng.choice(pool, n)
-            days = int((me - ms) / DAY)
-            rep = ms + rng.integers(0, days, n) * DAY
-            home = cust_city[cust[pidx] - 1]
-            ccity = np.where(rng.random(n) < 0.85, home, pick(rng, city_w, n))
-            mk = make[pidx]
-            is_od = ctype_name == "own_damage"
-            # Total loss: own damage only. In April 2026 Hyundai and Toyota drive an unusual spike.
-            tl = np.zeros(n, bool)
-            if is_od and n_tl:
-                w = np.ones(n)
-                if mm == "2026-04":
-                    w = w * np.where(np.isin(mk, [0, 1]), 3.0, 1.0)
-                tl[rng.choice(n, min(n_tl, n), replace=False, p=w / w.sum())] = True
-            rej_p = (0.11 if is_od else 0.04) * city_rej[ccity]
-            rejected = (rng.random(n) < rej_p) & ~tl
-            fraud = rng.random(n) < (0.018 if is_od else 0.006)
-            rejected |= fraud & (rng.random(n) < 0.35)
-            if is_od:
-                est = 9_000 * make_cost[mk] * rng.lognormal(0, 0.6, n)
-                est = np.where(tl, 55_000 * make_cost[mk] * rng.lognormal(0, 0.3, n), est)
-            else:
-                est = 7_500 * rng.lognormal(0, 0.8, n)
-                est = np.where(rng.random(n) < 0.01, est * 12, est)  # rare injury claims
-            est = est.round(2)
-            age = ((as_of - rep) / DAY).astype(int)
-            handle = rng.gamma(2.0, 12 if is_od else 18, n) + np.where(tl, 25, 0) + np.where(fraud, 60, 0)
-            handle = np.where(rng.random(n) < 0.03, handle + rng.uniform(150, 400, n), handle)  # a stuck tail
-            closed = handle < age
-            status = np.where(rejected & closed, "rejected", np.where(closed, "closed", "open"))
-            close_d = rep + handle.astype(int) * DAY
-            reason_idx = pick(rng, reason_w, n)
-            no_reason = rng.random(n) < 0.3
+            c = draw_claims(rng, claim_type, n, pool, month, first, stop, n_total_loss, book, customer_city, as_of)
             for k in range(n):
-                claim_id += 1
-                st = status[k]
+                claim_id = len(claims) + 1
+                status = c["status"][k]
                 reason = None
-                if st == "rejected" and not no_reason[k]:
-                    reason = "Fraud confirmed" if fraud[k] else REJECTION_REASONS[reason_idx[k]][0]
-                claims.append((claim_id, int(pidx[k]) + 1, ctype_name, str(rep[k]), int(ccity[k]) + 1, st,
-                               str(close_d[k]) if st != "open" else None, reason, bool(tl[k]), bool(fraud[k]), float(est[k])))
-                # payments
-                if st != "rejected":
-                    total = est[k] * (rng.uniform(0.8, 1.05) if st == "closed" else rng.uniform(0.0, 0.6))
-                    n_pay = 1 if total < 15_000 else int(rng.integers(1, 4))
-                    last = close_d[k] if st == "closed" else as_of
-                    span = max(1, int((last - rep[k]) / DAY))
-                    if total >= 50:
-                        for part in rng.dirichlet(np.ones(n_pay)) * total:
-                            pay_id += 1
-                            payments.append((pay_id, claim_id, str(rep[k] + int(rng.integers(1, span + 1)) * DAY), float(round(part, 2))))
-                # repair job
-                if is_od and st != "rejected" and not tl[k]:
-                    local = np.flatnonzero(centre_city == ccity[k])
-                    rc = int(rng.choice(local)) if len(local) and rng.random() < 0.9 else int(rng.integers(0, len(centres)))
-                    assigned = rep[k] + int(rng.integers(1, 6)) * DAY
-                    received = assigned + int(rng.integers(0, 5)) * DAY
-                    delivered = received + int(max(2, rng.normal(centre_speed[rc], centre_speed[rc] * 0.25))) * DAY
-                    if assigned > as_of:
-                        continue
-                    received_s = str(received) if received <= as_of else None
-                    delivered_s = str(delivered) if delivered <= as_of and st == "closed" else None
-                    job_id += 1
-                    jobs.append((job_id, claim_id, rc + 1, str(assigned), received_s, delivered_s))
+                if status == "rejected" and not c["no_reason"][k]:
+                    reason = "Fraud confirmed" if c["fraud"][k] else REJECTION_REASONS[c["reason"][k]][0]
+                claims.append((claim_id, int(c["policy"][k]) + 1, claim_type, str(c["reported"][k]),
+                               int(c["city"][k]) + 1, status, str(c["closed_on"][k]) if status != "open" else None,
+                               reason, bool(c["total_loss"][k]), bool(c["fraud"][k]), float(c["estimate"][k])))
+                if status != "rejected":
+                    add_payments(rng, payments, claim_id, status, c["estimate"][k], c["reported"][k],
+                                 c["closed_on"][k], as_of)
+                if claim_type == "own_damage" and status != "rejected" and not c["total_loss"][k]:
+                    add_repair_job(rng, jobs, claim_id, status, c["city"][k], c["reported"][k],
+                                   centre_city, centre_speed, as_of)
+    return claims, payments, jobs
 
+
+def build(scale: float, as_of: np.datetime64, seed: int) -> dict[str, list[tuple]]:
+    """Every table's rows. The order of the steps matters: they share one random generator."""
+    rng = np.random.default_rng(seed)
+    months, shares = months_covered(as_of)
+    customers, type_index, customer_types, customer_city = make_customers(rng, int(1_100_000 * scale))
+    policies, book = make_policies(rng, scale, months, shares, as_of, type_index, customer_types)
+    centres, centre_city, centre_speed = make_repair_centres(rng)
+    claims, payments, jobs = make_claims(rng, scale, months, shares, as_of, book, customer_city,
+                                         centre_city, centre_speed)
     return {
         "lines_of_business": list(LOBS),
         "cities": [(i + 1, c[0], c[1]) for i, c in enumerate(CITIES)],
@@ -292,42 +326,36 @@ def build(scale: float, as_of: np.datetime64, seed: int) -> dict[str, list[tuple
 
 
 def load(dsn: str, tables: dict[str, list[tuple]], as_of, scale, seed):
-    order = ["lines_of_business", "cities", "customers", "vehicle_makes", "policies",
-             "repair_centres", "claims", "payments", "repair_jobs"]
-    with psycopg.connect(dsn, autocommit=False) as conn:
+    with psycopg.connect(dsn) as conn:
         conn.execute((HERE / "schema.sql").read_text())
         conn.execute("SET search_path = motor")
-        # Policies reference earlier policies; load them without the self-reference check, then restore it.
+        # Renewals point at earlier policies; drop that check while loading and add it back after.
         conn.execute("ALTER TABLE policies DROP CONSTRAINT policies_renewed_from_policy_id_fkey")
-        for t in order:
-            rows = tables[t]
-            with conn.cursor().copy(f"COPY {t} FROM STDIN") as cp:
-                for r in rows:
-                    cp.write_row(r)
-            print(f"{t:<18} {len(rows):>9,} rows")
+        for table in TABLE_ORDER:
+            rows = tables[table]
+            with conn.cursor().copy(f"COPY {table} FROM STDIN") as copy:
+                for row in rows:
+                    copy.write_row(row)
+            print(f"{table:<18} {len(rows):>9,} rows")
         conn.execute("ALTER TABLE policies ADD CONSTRAINT policies_renewed_from_policy_id_fkey "
                      "FOREIGN KEY (renewed_from_policy_id) REFERENCES policies")
         conn.execute("INSERT INTO data_info VALUES (%s, now(), %s, %s)", (str(as_of), scale, seed))
-        for sql in ("CREATE INDEX ON claims (reported_date)", "CREATE INDEX ON claims (policy_id)",
-                    "CREATE INDEX ON claims (city_id)", "CREATE INDEX ON payments (claim_id)",
-                    "CREATE INDEX ON repair_jobs (claim_id)", "CREATE INDEX ON repair_jobs (repair_centre_id)",
-                    "CREATE INDEX ON policies (end_date)", "CREATE INDEX ON policies (renewed_from_policy_id)"):
-            conn.execute(sql)
+        for index in INDEXES:
+            conn.execute(f"CREATE INDEX ON {index}")
         conn.commit()
         conn.autocommit = True
         conn.execute("ANALYZE")
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--dsn", required=True, help="Postgres connection string for an owner/superuser account")
-    ap.add_argument("--scale", type=float, default=0.1, help="share of the prototype's real-size volumes (default 0.1)")
-    ap.add_argument("--as-of", default="2026-12-13", help="last date of data (default 2026-12-13)")
-    ap.add_argument("--seed", type=int, default=42)
-    a = ap.parse_args()
-    as_of = np.datetime64(a.as_of)
-    tables = build(a.scale, as_of, a.seed)
-    load(a.dsn, tables, as_of, a.scale, a.seed)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--dsn", required=True, help="Postgres connection string for an owner/superuser account")
+    parser.add_argument("--scale", type=float, default=0.1, help="share of real-size volumes (default 0.1)")
+    parser.add_argument("--as-of", default="2026-12-13", help="last date of data (default 2026-12-13)")
+    parser.add_argument("--seed", type=int, default=42)
+    args = parser.parse_args()
+    as_of = np.datetime64(args.as_of)
+    load(args.dsn, build(args.scale, as_of, args.seed), as_of, args.scale, args.seed)
 
 
 if __name__ == "__main__":
