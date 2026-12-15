@@ -8,13 +8,17 @@ Run:  pytest -q
 
 from __future__ import annotations
 
+import datetime as dt
+import decimal
 import hashlib
+import importlib
 import os
 import re
 from pathlib import Path
 
 import psycopg
 import pytest
+from fastapi.testclient import TestClient
 
 READER = os.environ.get("TEST_READER_URL")
 ADMIN = os.environ.get("TEST_ADMIN_URL")
@@ -29,10 +33,8 @@ TABLES = ["lines_of_business", "cities", "customers", "vehicle_makes", "policies
 @pytest.fixture(scope="module")
 def client():
     os.environ.update(QUERY_API_KEY=KEY, DATABASE_URL=READER, STATEMENT_TIMEOUT_MS="2000", RATE_LIMIT_PER_MIN="10000")
-    import importlib
     import app as app_module
-    importlib.reload(app_module)
-    from fastapi.testclient import TestClient
+    importlib.reload(app_module)  # app.py reads its settings at import time
     with TestClient(app_module.app) as c:
         yield c
 
@@ -50,6 +52,15 @@ def fingerprint() -> str:
                 f"SELECT count(*), md5(coalesce(string_agg(x::text, '|' ORDER BY x::text), '')) FROM motor.{t} x").fetchone()
             h.update(f"{t}:{n}:{digest};".encode())
     return h.hexdigest()
+
+
+def as_json(value):
+    """A database value the way the API returns it."""
+    if isinstance(value, decimal.Decimal):
+        return float(value)
+    if isinstance(value, (dt.date, dt.datetime)):
+        return value.isoformat()
+    return value
 
 
 def reference_queries():
@@ -90,9 +101,7 @@ def test_reference_questions_match_direct_query(client, qid, sql):
     r = ask(client, sql)
     assert r.status_code == 200, r.text
     with psycopg.connect(ADMIN) as conn:
-        cur = conn.execute(sql)
-        expected = [[float(v) if hasattr(v, "as_integer_ratio") and not isinstance(v, int) else
-                     (v.isoformat() if hasattr(v, "isoformat") else v) for v in row] for row in cur.fetchall()]
+        expected = [[as_json(v) for v in row] for row in conn.execute(sql).fetchall()]
     got = r.json()
     assert got["row_count"] == len(expected) and not got["truncated"]
     assert got["rows"] == expected, qid
