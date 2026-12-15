@@ -31,7 +31,7 @@ class Tools:
         self.citation = False
         self._schema = None
 
-    # ---------- helpers (not exposed to the model: they start with an underscore) ----------
+    # Methods starting with an underscore are helpers; TRiSM only offers the others to the agent.
 
     def _call(self, method: str, path: str, body: dict = None) -> dict:
         if not self.valves.QUERY_API_URL or not self.valves.QUERY_API_KEY:
@@ -61,8 +61,6 @@ class Tools:
                 return s
             self._schema = s
         return self._schema
-
-    # ---------- functions the agent can call ----------
 
     def get_today(self) -> str:
         """
@@ -115,7 +113,7 @@ class Tools:
         (COUNT, SUM, AVG, GROUP BY, ORDER BY ... LIMIT) instead of fetching raw rows.
         If the result has an "error", read its "detail", fix the SQL and try again.
         """
-        # Field() defaults appear when the platform calls without an argument; treat them as empty.
+        # A missing argument arrives as the Field() default object, not a string.
         sql = sql if isinstance(sql, str) else ""
         purpose = purpose if isinstance(purpose, str) else ""
         r = self._call("POST", "/query", {"sql": sql})
