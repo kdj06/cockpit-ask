@@ -1730,7 +1730,7 @@ function drawReport(note=''){
     <div class="rh">Saved reports</div>${REPORTS.length?REPORTS.map(r=>`<button data-r="${esc(r.id)}" class="${rep&&rep.id===r.id?'on':''}"><b>${esc(r.name)}</b><span>${r.card_count} item${r.card_count===1?'':'s'} · ${when(r.updated_at)}</span></button>`).join(''):'<div class="empty" style="padding:4px 10px">None saved yet</div>'}`;
   $('#repRail').querySelectorAll('button').forEach(b=>b.onclick=()=>openReport(b.dataset.r===''?null:b.dataset.r));
   $('#repTitle').textContent=rep?rep.name:'Mobility executive report';
-  $('#repMeta').textContent=note||(rep?`${items.length} items · saved ${when(rep.created_at)} · last changed ${when(rep.updated_at)}`:`Draft · ${items.length} item${items.length===1?'':'s'}`);
+  $('#repMeta').textContent=note||(rep?`${items.length} item${items.length===1?'':'s'} · saved ${when(rep.created_at)} · last changed ${when(rep.updated_at)}`:`Draft · ${items.length} item${items.length===1?'':'s'}`);
   $('#repName').value=rep?rep.name:''; $('#repName').placeholder=rep?'Rename report':'Report name';
   $('#repSave').textContent=rep?'Rename':'Save'; $('#repDel').style.display=rep?'':'none';
   $('#repBody').innerHTML=(items.length?'':'<section><p class="empty">Nothing here yet. Pin an answer, or use + on any dashboard card.</p></section>')+
