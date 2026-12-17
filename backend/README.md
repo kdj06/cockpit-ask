@@ -20,8 +20,10 @@ pip install -r requirements.txt
 python users.py add khadejah
 $env:TRISM_API_KEY_FILE = "C:\Users\khade\Downloads\trism-cockpit-key.txt"
 $env:SESSION_SECRET = python -c "import secrets; print(secrets.token_urlsafe(48))"
-uvicorn app:app_from_env --factory --port 8000
+python -m uvicorn app:app_from_env --factory --port 8000
 ```
+
+Then open http://127.0.0.1:8000 and sign in. The page itself is built by `cockpit/build_page.py` (see `cockpit/README.md`).
 
 ## Tests
 
