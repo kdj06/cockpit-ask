@@ -139,6 +139,14 @@ def test_refresh_uses_a_fresh_conversation_and_cleans_up(env):
     assert fake.calls[0]["conversation_id"] is None and fake.deleted == ["conv-1"]
 
 
+def test_refresh_asks_for_the_same_view(env):
+    app, fake = env
+    signed_in(app).post("/api/refresh", json={"question": "Split of claims by customer type", "view": "share"})
+    assert fake.calls[0]["message"].startswith("Split of claims by customer type")
+    assert 'view "share"' in fake.calls[0]["message"]
+    assert signed_in(app).post("/api/refresh", json={"question": "q", "view": "pie"}).status_code == 422
+
+
 # ---------- acceptance criterion 6: a bad answer becomes plain text ----------
 
 @pytest.mark.parametrize("content, problem", [

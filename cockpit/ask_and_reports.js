@@ -170,7 +170,7 @@ $('#repRefresh').onclick=async()=>{ const btn=$('#repRefresh'), items=openItems(
   try{
     for(let k=0;k<items.length;k++){ const p=items[k]; drawReport(`Refreshing ${k+1} of ${items.length}…`);
       if(p.rec.t!=='ask'){ items[k]=materialize(p.rec); continue; }
-      try{ const r=await api('/api/refresh',{method:'POST',body:{question:p.rec.q},timeout:60000});
+      try{ const r=await api('/api/refresh',{method:'POST',body:{question:p.rec.q,view:p.out.answer.view},timeout:60000});
         // Keep the old card if the new answer lost its numbers (format problem, or the agent could not answer this time).
         if(r.fallback||(r.answer.view==='text'&&p.out.answer.view!=='text')){ failed++; p.stale=true; continue; }
         items[k]={...answerPin(r.answer,p.rec.q),rec:p.rec,scope:p.scope}; }

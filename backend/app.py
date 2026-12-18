@@ -18,6 +18,7 @@ import os
 import sys
 import time
 from dataclasses import dataclass
+from typing import Literal
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException, Request
@@ -84,6 +85,7 @@ class AskIn(BaseModel):
 
 class RefreshIn(BaseModel):
     question: str = Field(..., min_length=1, max_length=1000)
+    view: Literal["kpi", "trend", "comparison", "ranking", "share", "table", "text"] | None = None
 
 
 class CardsIn(BaseModel):
@@ -98,6 +100,13 @@ class ReportIn(BaseModel):
 class ReportUpdate(BaseModel):
     name: str | None = Field(None, min_length=1, max_length=100)
     cards: list[dict] | None = Field(None, max_length=MAX_CARDS)
+
+
+def refresh_message(question: str, view: str | None) -> str:
+    """The pinned question, asking for the same view so a refreshed card keeps its look."""
+    if not view or view == "text":
+        return question
+    return f'{question}\n\n(Refreshing a pinned card: answer with view "{view}", as before.)'
 
 
 def _check_size(cards: list[dict] | None) -> None:
@@ -188,7 +197,7 @@ def create_app(settings: Settings, trism: TrismClient | None = None) -> FastAPI:
     def refresh(body: RefreshIn, user: str = Depends(current_user)):
         """Ask a pinned card's question again in a fresh conversation, then delete that conversation."""
         try:
-            reply = trism.chat(body.question, end_user_id=user)
+            reply = trism.chat(refresh_message(body.question, body.view), end_user_id=user)
         except TrismTimeout as e:
             return JSONResponse(status_code=504, content={"error": "timeout", "detail": str(e)})
         except TrismError as e:
