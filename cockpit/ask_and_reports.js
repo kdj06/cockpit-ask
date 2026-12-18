@@ -82,7 +82,7 @@ function drawAnswer(el,A,asTable=false){
 }
 function provenanceLine(A){
   const p=A.provenance; if(!p) return '';
-  const bits=[p.tables&&p.tables.length?'From '+p.tables.join(', '):'', p.row_count!=null?fN(p.row_count)+' rows':'', p.data_as_of?'data as of '+p.data_as_of:''].filter(Boolean);
+  const bits=[p.tables&&p.tables.length?'From '+p.tables.join(', '):'', p.row_count!=null?fN(p.row_count)+(p.row_count===1?' row':' rows'):'', p.data_as_of?'data as of '+p.data_as_of:''].filter(Boolean);
   return bits.length?`<div class="prov">${esc(bits.join(' · '))}</div>`:'';
 }
 
