@@ -23,7 +23,7 @@ Studio › Tools › New tool › Write a tool.
    - Require approval gate: off (it only reads)
    - Sandbox settings: add the query API's domain (for example `cockpit-data.example.com`) to Allowed domains. Keep the default time (1 min) and memory (512 MB).
 3. Click Create tool, then Confirm.
-4. **Credentials:** set `QUERY_API_URL` (for example `https://cockpit-data.example.com`) and `QUERY_API_KEY`. They appear as the tool's settings (Valves). Ask an admin to set them as a shared credential, so the agent's service account can use them.
+4. **Credentials:** the tool's admin settings (Valves) can't be edited directly. On the tools list, open the tool's `...` menu › Assign credential, and make two credentials with a shared value: one writes the query API's address (for example `https://cockpit-data.example.com`) into `QUERY_API_URL`, the other writes its key into `QUERY_API_KEY`. Leave Required off.
 
 The tool gives the agent three functions: `get_today`, `describe_data` and `run_query`.
 
@@ -76,4 +76,6 @@ The reply has a `conversation_id` and `message.content`, which should be one JSO
 
 ## Tested so far
 
-The tool was tested outside TRiSM against the query API and the dummy database: `get_today` gives `last_complete_month` 2026-11, `describe_data` is about 1,240 tokens, `run_query` returns real rows, and SQL mistakes, refused queries, a wrong key and an unreachable service all come back as clear messages. The agent itself can only be tested on TRiSM once the query API is hosted.
+The tool was first tested outside TRiSM with `try_tool.py`: `get_today` gives `last_complete_month` 2026-11, `describe_data` is about 1,240 tokens, `run_query` returns real rows, and SQL mistakes, refused queries, a wrong key and an unreachable service all come back as clear messages.
+
+On staging TRiSM (17 to 18 Dec 2026), with the query API behind an ngrok tunnel, the agent answered all 10 sample questions with numbers matching the database, kept context for "now only Riyadh", said "not in the data" for a share price question, and refused six change requests including a prompt injection. Number questions took about 8 to 10 seconds, at about 7,100 tokens each.
