@@ -30,6 +30,7 @@ Data runs from 1 December 2024 to 13 December 2026 (`data_info.data_as_of`). Mon
 | claims | 94,080 |
 | payments | 104,848 |
 | repair_jobs | 18,050 |
+| data_info | 1 |
 
 Every table and column has a plain-English comment (`COMMENT ON`), which the query API passes to the agent as the schema description.
 

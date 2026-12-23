@@ -1,7 +1,7 @@
 """Try the TRiSM tool on your laptop before putting it into TRiSM.
 
-Needs the security guard (query API) running, and its key in this terminal:
-    $env:QUERY_API_KEY = "<the key the guard was started with>"
+Needs the query API running, and its key in this terminal:
+    $env:QUERY_API_KEY = "<the key the query API was started with>"
 Run from the project folder:
     python trism\try_tool.py
 """
@@ -16,7 +16,7 @@ module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 
 tool = module.Tools()
-# In TRiSM an admin fills these in as credentials; here they point at the guard on this laptop.
+# In TRiSM an admin fills these in as credentials; here they point at the query API on this machine.
 tool.valves.QUERY_API_URL = os.environ.get("QUERY_API_URL", "http://localhost:8800")
 tool.valves.QUERY_API_KEY = os.environ.get("QUERY_API_KEY", "")
 
@@ -40,5 +40,5 @@ print("   columns:", result.get("columns"), " rows:", result.get("rows"), " erro
 print("\n4. run_query with a SQL mistake (the AI reads this and fixes its SQL)")
 print("  ", tool.run_query(sql="SELECT no_such_column FROM claims"))
 
-print("\n5. run_query trying to delete (refused by the guard)")
+print("\n5. run_query trying to delete (refused by the query API)")
 print("  ", tool.run_query(sql="DELETE FROM claims"))

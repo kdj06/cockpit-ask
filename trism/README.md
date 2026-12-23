@@ -61,7 +61,7 @@ The agent's Access & publishing tab › Publish to API, then set:
    - Name `Cockpit backend`, Acts as `Cockpit Ask Service`
    - May be used for: Calling agents and tools
    - Limit to specific models: `Cockpit Ask Your Data`
-   - IP allowlist: the cockpit backend server's address
+   - IP allowlist: left empty for the PoC; add the backend server's address once it is hosted
 4. Copy the key (it is shown once) and store it only on the backend server as `TRISM_API_KEY`.
 
 ## 5. Check it from the command line

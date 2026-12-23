@@ -18,8 +18,8 @@ import os
 import sys
 import time
 from dataclasses import dataclass
-from typing import Literal
 from pathlib import Path
+from typing import Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
@@ -67,9 +67,9 @@ class Settings:
             session_secret=secret,
             trism_base_url=os.environ.get("TRISM_BASE_URL", cls.trism_base_url),
             trism_model=os.environ.get("TRISM_MODEL", cls.trism_model),
-            users_file=Path(os.environ.get("USERS_FILE", HERE / "users.json")),
-            data_dir=Path(os.environ.get("DATA_DIR", HERE / "data")),
-            ask_timeout_seconds=float(os.environ.get("ASK_TIMEOUT_SECONDS", "45")),
+            users_file=Path(os.environ.get("USERS_FILE", cls.users_file)),
+            data_dir=Path(os.environ.get("DATA_DIR", cls.data_dir)),
+            ask_timeout_seconds=float(os.environ.get("ASK_TIMEOUT_SECONDS", cls.ask_timeout_seconds)),
         )
 
 
